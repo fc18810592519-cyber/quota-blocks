@@ -110,7 +110,15 @@ public static class CodexQuotaService
 
             if (weekly is null) throw QuotaException.Temporary("Codex 暂时没有返回周额度。");
 
-            var session = primary is not null && !ReferenceEquals(primary, weekly) ? primary : null;
+            // The API does not guarantee whether the shorter window is primary
+            // or secondary. Pick the non-weekly window by duration instead of
+            // assuming it is always primary.
+            var session = new[] { primary, secondary }
+                .FirstOrDefault(w =>
+                    w is not null
+                    && !ReferenceEquals(w, weekly)
+                    && w.DurationMinutes > 0
+                    && w.DurationMinutes < 7 * 24 * 60);
 
             return new QuotaSnapshot(
                 QuotaProvider.Codex,

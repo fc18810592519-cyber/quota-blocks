@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
   Publishes Quota Blocks into %LOCALAPPDATA%\Programs\QuotaBlocks, registers
@@ -41,5 +41,5 @@ else {
 
 if (-not $NoStart) {
     Start-Process $exe
-    Write-Host '已启动，看屏幕左下角。' -ForegroundColor Green
+    Write-Host '已启动，看任务栏右侧通知区域左边。' -ForegroundColor Green
 }

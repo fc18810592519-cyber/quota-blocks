@@ -1,28 +1,34 @@
+<p align="center">
+  <img src="windows/assets/codex-quota-launcher.png" width="96" alt="Quota Blocks route mark">
+</p>
+
 # Quota Blocks
 
-See your remaining ChatGPT/Codex and Claude subscription quotas at a glance.
+**A calmer way to keep Codex visible without keeping Codex in the foreground.**
 
-Quota Blocks is available for both desktop platforms:
+Quota Blocks began as a compact quota meter and now has two platform-specific
+expressions:
 
-| Platform | Surface | Source and installation |
+| Platform | What you see | Source and installation |
 | --- | --- | --- |
-| **macOS 14+** | Two compact rows in the menu bar | [mac/](mac/) |
-| **Windows 10/11** | Two compact rows in the bottom-left of the taskbar | [windows/](windows/) |
+| **Windows 10/11** | A 30 px Codex route mark beside the notification area. Its ring shows weekly quota; click it for recent local conversations and milestones. | [windows/](windows/) |
+| **macOS 14+** | Two compact menu-bar rows for ChatGPT/Codex and Claude quota. | [mac/](mac/) |
 
-Both versions show five quota blocks plus the exact remaining percentage, refresh
-automatically every two minutes, open a detailed bilingual panel, and support
-launch at login.
-
-![Quota Blocks for Windows](windows/docs/panel-en.png)
+The Windows edition is intentionally personal and quiet: warm paper surfaces,
+one burnt-orange route mark, honest inferred status labels, and a fixed action
+that always takes you back to the selected Codex conversation.
 
 > Quota Blocks is an independent, unofficial open-source project. It is not
 > affiliated with, endorsed by, or sponsored by OpenAI or Anthropic.
 
 ## Privacy
 
-Quota Blocks runs locally, has no server, analytics, ads, or telemetry, and
-treats existing provider credentials as read-only. See [PRIVACY.md](PRIVACY.md).
+Quota Blocks has no server, analytics, ads, or telemetry. The Windows edition
+does not request, collect, or store an API key; it uses your existing local
+Codex sign-in to read quota and reads conversation milestones from local Codex
+data. Both stay on the machine, and conversation content is never uploaded.
+Platform details are documented in [PRIVACY.md](PRIVACY.md).
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) · Copyright © 2026 Nathan Cheng Yi

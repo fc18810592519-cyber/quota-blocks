@@ -1,78 +1,44 @@
 # Quota Blocks for Windows
 
-A compact taskbar widget that shows how much ChatGPT/Codex and Claude subscription
-quota you have left. Windows port of the macOS menu bar app in [the root of this
-repository](../README.md); the two share their provider icons and their reading
-of the same local sources.
+A small Codex route mark for the Windows taskbar: quota on the outside,
+conversation progress on the inside.
 
-Windows has no menu bar, so instead of a status item the app draws its two rows
-directly onto the taskbar in the **bottom-left corner** — no panel, no border,
-just the content. Each row is a provider icon, five blocks, and the remaining
-weekly percentage. Click it for a panel with every window, reset times, and the
-app's settings.
+The 30 px mark sits immediately before the notification area. Its outer ring is
+the **remaining** Codex weekly quota. The three inner nodes form a quiet route
+signal based on the most recently updated local Codex conversation.
 
-Percentages always mean **remaining** quota, not used.
+Click the mark to open a warm, paper-like work panel:
 
-![The bar, sitting in the taskbar](docs/bar.png)
+- up to six recent Codex conversations;
+- current milestone, elapsed time, and an explicitly labelled inferred status;
+- a scrollable milestone timeline;
+- a pin control for keeping the panel open;
+- a fixed **回到这个 Codex 对话** action that remains available while the
+  timeline scrolls.
 
-| Details panel | English |
-| --- | --- |
-| ![Details panel in Chinese](docs/panel-zh.png) | ![Details panel in English](docs/panel-en.png) |
-
-> Independent, unofficial project. Not affiliated with, endorsed by, or sponsored
-> by OpenAI or Anthropic.
+> Independent, unofficial project. Not affiliated with, endorsed by, or
+> sponsored by OpenAI or Anthropic.
 
 ## What it reads
 
-| Row | Source |
+| Purpose | Local source |
 | --- | --- |
-| **ChatGPT / Codex** | `codex.exe app-server` over stdio — the same JSON-RPC call the Codex desktop app makes. Reports the weekly window and its reset time. |
-| **Claude** | Whichever local source is signed in, in this order: the Claude Code CLI's OAuth session, then the Claude desktop app's own usage log. |
+| **Quota ring** | `codex.exe app-server` over stdio, using the local rate-limit call made by Codex itself. |
+| **Conversation list and milestones** | `%USERPROFILE%\.codex\session_index.jsonl` and the corresponding read-only rollout JSONL files under `%USERPROFILE%\.codex\sessions`. |
 
-### The two Claude sources
-
-1. **Claude Code CLI** — `%USERPROFILE%\.claude\.credentials.json` plus Anthropic's
-   usage endpoint. Gives the 5-hour session, weekly, and Fable limits *with*
-   reset times. These credentials are treated as strictly read-only: Claude Code
-   owns and rotates them, and this app never writes them.
-2. **Claude desktop app** — `%APPDATA%\Claude\plan-usage-history.json`. No
-   network and no credentials, but only the used percentages for the 5-hour and
-   weekly windows, no reset times, and it only advances while the desktop app is
-   running.
-
-The stored access token only lasts a few hours, which would leave (1) available
-briefly after each sign-in and then gone for the rest of the day. So when it has
-expired, the app runs your own `claude` CLI once with a model name that cannot
-exist: Claude Code refreshes its own access token before sending the request, the
-request fails before consuming any quota, and the app re-reads what Claude Code
-wrote. Claude Code owns the rotating refresh token — this app never calls the
-OAuth endpoint and never writes credential storage. Attempts are spaced ten
-minutes apart so a genuinely signed-out CLI cannot cause a launch every cycle.
-
-If that cannot recover the session, the app falls back to (2). The bar dims the
-Claude percentage to show it is on the lesser source — the number is still real,
-but it can go stale — and the panel says so, including why the reset times are
-absent. The desktop app's log simply does not record them, so there is nothing to
-show rather than something that failed to parse:
-
-```
-来源：Claude 桌面版本地记录 · 07-27 00:13
-该来源不含重置时间 · 运行 claude auth login 可恢复
-```
-
-Running `claude auth login` in a terminal restores the richer source; the app
-switches back on its next refresh, no restart needed.
-
-Nothing is ever sent anywhere except Anthropic's own usage endpoint, using
-credentials that are already on the machine.
+The milestone reader may display local thread titles and Codex commentary text
+inside the panel. It does not modify those files, start a web server, upload
+conversation content, or request, collect, or store an API key. Quota access
+uses your existing local Codex sign-in. Status labels such as “近期推进·推断” are
+deliberately marked as signals: a second local process cannot authoritatively
+know whether the Codex desktop UI is still running that turn.
 
 ## Requirements
 
 - Windows 10/11
 - [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)
   (already present if you have the .NET 8 SDK)
-- Codex / ChatGPT desktop app installed and signed in, for the Codex row
-- Claude Code CLI or the Claude desktop app signed in, for the Claude row
+- Codex installed and signed in
 
 ## Install
 
@@ -105,19 +71,18 @@ Add `--refresh` to also exercise the Claude Code credential refresh:
 
 ## Using it
 
-- **Click the bar** — opens the details panel: every window with its remaining
-  percentage and reset time, the data source, and the actions below.
-- **切换为 English / 切换为中文** — language toggle, remembered in the registry.
-- **开机自动启动** — launch at login, a `Run` entry under `HKCU`.
-- **退出** — quits. There is no tray icon; this is the only way out.
-- Click anywhere else, or press `Esc`, to dismiss the panel.
+- **Click the route mark** — open or close the conversation panel.
+- **Choose a conversation** — show its current milestone and timeline.
+- **Scroll the right side** — the timeline moves; the return-to-conversation
+  action stays fixed at the bottom.
+- **固定 / 已固定** — keep the panel visible while working elsewhere.
+- **回到这个 Codex 对话** — open the exact conversation through its local
+  `codex://threads/...` link.
+- Click elsewhere or press `Esc` to dismiss an unpinned panel.
 
-The bar follows the taskbar itself: it stays on top of everything while the
-taskbar is showing, and disappears whenever the taskbar does — under a fullscreen
-window, or when an auto-hiding taskbar has slid away.
-
-The app refreshes every 2 minutes. There is deliberately no manual refresh and no
-way to reset a quota.
+The route mark follows the taskbar and stays immediately before the notification
+area. It disappears with an auto-hidden taskbar and under a fullscreen window.
+Quota refreshes every two minutes; milestone signals refresh every ten seconds.
 
 ## Implementation notes
 
@@ -143,11 +108,8 @@ are worth keeping:
   stall input machine-wide. The quota services `ConfigureAwait(false)` their way
   off it, which matters because the Codex reader waits on a child process as it
   tears down.
-- The bar has no background, but a layered window passes clicks through any
-  pixel with zero alpha, so it still fills itself with `alpha = 3` to stay
-  clickable.
-- Clicking the taskbar raises `Shell_TrayWnd` within the topmost band and the bar
-  lives inside the taskbar's own rectangle, so it gets covered. A
+- Clicking the taskbar raises `Shell_TrayWnd` within the topmost band and the
+  route mark lives inside the taskbar's own rectangle, so it gets covered. A
   `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` re-asserts topmost immediately.
 - Whether to show at all is read from the taskbar window's real position, not
   inferred from the working area — an auto-hidden taskbar slides off-screen and
@@ -158,18 +120,19 @@ are worth keeping:
   makes that immediate; unscoped it would be every window move on the system. A
   one-second timer re-evaluates as a backstop, which also recovers if explorer
   restarts and takes the hook with it.
+- `TrayNotifyWnd` anchors the route mark immediately before the notification
+  area instead of assuming that every taskbar starts at the bottom-left.
 - All metrics are authored at 96 dpi and scaled by `DeviceDpi / 96`, so the
   widget stays crisp at 150%/200% scaling.
 
 Set `QUOTABLOCKS_LOG=1` to get a `quota-blocks.log` next to the executable.
 
-## Attribution
+## Visual identity
 
-The provider marks are embedded straight from `../mac/Sources/QuotaBlocks/Resources`
-rather than copied, so the two ports cannot drift apart. The macOS app adapted
-them from the MIT-licensed [CodexBar](https://github.com/steipete/CodexBar).
-OpenAI, ChatGPT, Anthropic, Claude, and Fable are trademarks of their respective
-owners.
+The Windows edition uses a custom burnt-orange return mark, warm paper surfaces,
+and restrained route signals. The icon files under `assets/` contain no account
+data or generated screenshots. OpenAI, ChatGPT, Anthropic, Claude, and Fable are
+trademarks of their respective owners.
 
 ## License
 
