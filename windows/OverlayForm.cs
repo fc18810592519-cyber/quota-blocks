@@ -1,31 +1,25 @@
-using System.Drawing.Drawing2D;
 using Microsoft.Win32;
 
 namespace QuotaBlocks;
 
 /// <summary>
-/// The bar itself: two rows of provider icon, five blocks and the remaining
-/// weekly percentage, pinned to the bottom-left corner on top of the taskbar.
+/// A compact milestone route mark pinned beside the notification area. The
+/// outer ring is weekly quota; the three inner nodes are conversation progress.
 /// </summary>
 public sealed class OverlayForm : LayeredForm
 {
     // Logical (96 dpi) metrics; everything is multiplied by the monitor scale.
-    // A little slack around the content so the bar stays comfortably clickable
-    // now that there is no panel to aim at.
-    private const float PadX = 5f;
-    private const float PadY = 4f;
-    private const float RowHeight = 14f;
-    private const float RowGap = 2f;
-    private const float IconSize = 11f;
-    private const float IconGap = 6f;
-    private const float BlockWidth = 6f;
-    private const float BlockHeight = 8f;
-    private const float BlockGap = 3f;
-    private const float ValueGap = 7f;
+    private const float IconSize = 30f;
     private const float ScreenMargin = 9f;
-    private const int BlockCount = 5;
+
+    private static readonly Color PillAccent = Color.FromArgb(255, 210, 82, 45);
+    private static readonly Color PillMuted = Color.FromArgb(255, 205, 194, 184);
+    private static readonly Color RouteOrange = Color.FromArgb(255, 210, 82, 45);
+    private static readonly Color DiscSurface = Color.FromArgb(248, 255, 250, 244);
+    private static readonly Color DiscBorder = Color.FromArgb(255, 218, 204, 192);
 
     private readonly System.Windows.Forms.Timer refreshTimer = new();
+    private readonly System.Windows.Forms.Timer milestoneTimer = new();
     private readonly System.Windows.Forms.Timer topmostTimer = new();
     // Long enough to absorb a duplicate delivery of one click, short enough that
     // deliberately clicking twice in a row still opens and closes the panel.
@@ -38,12 +32,14 @@ public sealed class OverlayForm : LayeredForm
     private IntPtr foregroundHook;
     private IntPtr taskbarHook;
     private Rectangle lastTaskbar = Rectangle.Empty;
+    private Rectangle lastNotificationArea = Rectangle.Empty;
     private DateTime lastToggleAt = DateTime.MinValue;
     private DateTime detailsClosedAt = DateTime.MinValue;
     private CancellationTokenSource? inFlight;
+    private bool milestoneRefreshRunning;
 
     private QuotaState codexState = new QuotaState.Loading();
-    private QuotaState claudeState = new QuotaState.Loading();
+    private MilestoneSnapshot milestoneState = MilestoneSnapshot.Loading;
 
     public OverlayForm() : base(clickThroughFocus: true)
     {
@@ -52,6 +48,8 @@ public sealed class OverlayForm : LayeredForm
 
         refreshTimer.Interval = 120_000;
         refreshTimer.Tick += (_, _) => _ = RefreshAsync();
+        milestoneTimer.Interval = 10_000;
+        milestoneTimer.Tick += (_, _) => _ = RefreshMilestonesAsync();
 
         // Backstop only — the shell hooks below handle the common cases
         // immediately. This catches what raises no event at all, and recovers if
@@ -61,8 +59,7 @@ public sealed class OverlayForm : LayeredForm
     }
 
     public QuotaState CodexState => codexState;
-
-    public QuotaState ClaudeState => claudeState;
+    public MilestoneSnapshot MilestoneState => milestoneState;
 
     protected override void OnLoad(EventArgs e)
     {
@@ -73,6 +70,7 @@ public sealed class OverlayForm : LayeredForm
         Log.Write($"positioned at {Bounds}");
         Redraw();
         refreshTimer.Start();
+        milestoneTimer.Start();
         topmostTimer.Start();
 
         // The taskbar can move, resize or flip between light and dark without
@@ -116,7 +114,22 @@ public sealed class OverlayForm : LayeredForm
         // the app may well have started under a fullscreen window.
         ApplyVisibility();
 
-        _ = RefreshAsync();
+        _ = Program.QaMode is null ? RefreshAsync() : OpenQaStateAsync();
+    }
+
+    private async Task OpenQaStateAsync()
+    {
+        await RefreshAsync();
+        if (IsDisposed) return;
+        ToggleDetails();
+        if (Program.QaMode == "detail") details?.SelectFirst();
+        if (Program.QaMode == "second") details?.SelectSecond();
+        if (Program.QaMode == "pin") details?.SetPinnedForQa();
+        if (Program.QaMode == "scroll")
+        {
+            details?.SelectSecond();
+            details?.ScrollToBottom();
+        }
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
@@ -163,7 +176,8 @@ public sealed class OverlayForm : LayeredForm
         // A retracted auto-hide taskbar leaves only a sliver behind, which is
         // far too little to sit the bar in.
         var taskbarShowing = onScreen.Height >= Height && onScreen.Width > 0;
-        var fullscreen = Native.CoversScreen(Native.GetForegroundWindow(), screen.Bounds);
+        var fullscreen = Program.QaMode is null
+            && Native.CoversScreen(Native.GetForegroundWindow(), screen.Bounds);
 
         if (!taskbarShowing || fullscreen)
         {
@@ -176,9 +190,11 @@ public sealed class OverlayForm : LayeredForm
 
         // The taskbar location hook fires often, and measuring the content
         // allocates, so only re-place the bar when the strip actually moved.
-        if (onScreen != lastTaskbar)
+        var notificationArea = Native.NotificationAreaBounds();
+        if (onScreen != lastTaskbar || notificationArea != lastNotificationArea)
         {
             lastTaskbar = onScreen;
+            lastNotificationArea = notificationArea;
             Reposition(onScreen);
         }
 
@@ -218,113 +234,47 @@ public sealed class OverlayForm : LayeredForm
     protected override Size MeasureContent()
     {
         var scale = DpiScale;
-        using var font = Fonts.Numeric(ValueFontSize(scale));
-        var valueWidth = Math.Max(
-            Measure("100%", font),
-            Math.Max(Measure(ValueText(codexState), font), Measure(ValueText(claudeState), font)));
-
-        var width = S(PadX, scale) + S(IconSize, scale) + S(IconGap, scale)
-            + BlockCount * S(BlockWidth, scale) + (BlockCount - 1) * S(BlockGap, scale)
-            + S(ValueGap, scale) + valueWidth + S(PadX, scale);
-
-        var height = S(PadY, scale) * 2 + S(RowHeight, scale) * 2 + S(RowGap, scale);
-
-        return new Size((int)Math.Ceiling(width), (int)Math.Ceiling(height));
-    }
-
-    private static float ValueFontSize(float scale) => S(11f, scale);
-
-    private static float Measure(string text, Font font)
-    {
-        using var bitmap = new Bitmap(1, 1);
-        using var g = Graphics.FromImage(bitmap);
-        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-        return g.MeasureString(text, font, PointF.Empty, StringFormat.GenericTypographic).Width;
+        var side = S(IconSize, scale);
+        return new Size((int)Math.Ceiling(side), (int)Math.Ceiling(side));
     }
 
     protected override void Render(Graphics g, Size size)
     {
-        var theme = Theme.Current;
         var scale = DpiScale;
+        var center = new PointF(size.Width / 2f, size.Height / 2f);
+        var discRect = new RectangleF(S(2.5f, scale), S(2.5f, scale), size.Width - S(5f, scale), size.Height - S(5f, scale));
+        using (var discBrush = new SolidBrush(DiscSurface)) g.FillEllipse(discBrush, discRect);
+        using (var discPen = new Pen(DiscBorder, Math.Max(1f, S(1f, scale)))) g.DrawEllipse(discPen, discRect);
 
-        // No panel, no border: the rows sit directly on the taskbar. The fill is
-        // still needed because a layered window passes clicks straight through
-        // any pixel with zero alpha, which would make the bar unclickable.
-        using (var hitTestFill = new SolidBrush(Color.FromArgb(3, 0, 0, 0)))
+        var ringRect = new RectangleF(S(4.5f, scale), S(4.5f, scale), size.Width - S(9f, scale), size.Height - S(9f, scale));
+        using var basePen = new Pen(PillMuted, Math.Max(1f, S(1.2f, scale)));
+        g.DrawEllipse(basePen, ringRect);
+        if (codexState is QuotaState.Available available)
         {
-            g.FillRectangle(hitTestFill, 0, 0, size.Width, size.Height);
+            using var quotaPen = new Pen(PillAccent, Math.Max(1.5f, S(1.8f, scale))) { StartCap = System.Drawing.Drawing2D.LineCap.Round, EndCap = System.Drawing.Drawing2D.LineCap.Round };
+            g.DrawArc(quotaPen, ringRect, -90, (float)(available.Snapshot.Weekly.RemainingPercent * 3.6));
         }
 
-        DrawRow(g, theme, scale, QuotaProvider.Codex, codexState, S(PadY, scale));
-        DrawRow(g, theme, scale, QuotaProvider.Claude, claudeState, S(PadY, scale) + S(RowHeight + RowGap, scale));
-    }
-
-    private void DrawRow(Graphics g, Theme theme, float scale, QuotaProvider provider, QuotaState state, float top)
-    {
-        var rowHeight = S(RowHeight, scale);
-        var x = S(PadX, scale);
-
-        var iconSize = S(IconSize, scale);
-        DrawIcon(g, provider, new RectangleF(x, top + (rowHeight - iconSize) / 2f, iconSize, iconSize));
-        x += iconSize + S(IconGap, scale);
-
-        var filled = state is QuotaState.Available available ? available.Snapshot.Weekly.FilledBlockCount : 0;
-        var blockWidth = S(BlockWidth, scale);
-        var blockHeight = S(BlockHeight, scale);
-        var blockTop = top + (rowHeight - blockHeight) / 2f;
-        var color = Theme.Provider(provider);
-
-        for (var i = 0; i < BlockCount; i++)
+        var active = milestoneState.Conversations.FirstOrDefault()?.Signal is ConversationSignal.Active or ConversationSignal.Recent;
+        var routeColor = active ? RouteOrange : Color.FromArgb(255, 105, 101, 97);
+        using var routePen = new Pen(routeColor, Math.Max(1.1f, S(1.25f, scale))) { StartCap = System.Drawing.Drawing2D.LineCap.Round, EndCap = System.Drawing.Drawing2D.LineCap.Round };
+        var x = center.X;
+        var top = center.Y - S(4.5f, scale);
+        var gap = S(4.5f, scale);
+        g.DrawLine(routePen, x, top, x, top + gap * 2);
+        for (var i = 0; i < 3; i++)
         {
-            var rect = new RectangleF(x + i * (blockWidth + S(BlockGap, scale)), blockTop, blockWidth, blockHeight);
-            g.FillRounded(rect, S(1.6f, scale), i < filled ? color : theme.EmptyBlock);
+            var radiusNode = i == 1 && active ? S(1.75f, scale) : S(1.35f, scale);
+            using var brush = new SolidBrush(routeColor);
+            g.FillEllipse(brush, x - radiusNode, top + gap * i - radiusNode, radiusNode * 2, radiusNode * 2);
         }
-
-        x += BlockCount * blockWidth + (BlockCount - 1) * S(BlockGap, scale) + S(ValueGap, scale);
-
-        // A reading from a degraded source is dimmed rather than hidden: the
-        // number is still real, but it can go stale, and the bar was previously
-        // giving no hint at all that it had fallen back. The panel says why.
-        var trustworthy = state is QuotaState.Available available2
-            && available2.Snapshot.Source != QuotaSource.ClaudeDesktopLog;
-
-        using var font = Fonts.Numeric(ValueFontSize(scale));
-        using var brush = new SolidBrush(trustworthy ? theme.Text : theme.SecondaryText);
-        var text = ValueText(state);
-        var textSize = g.MeasureString(text, font, PointF.Empty, StringFormat.GenericTypographic);
-        g.DrawString(text, font, brush, x, top + (rowHeight - textSize.Height) / 2f, StringFormat.GenericTypographic);
     }
-
-    private static void DrawIcon(Graphics g, QuotaProvider provider, RectangleF rect)
-    {
-        var path = SvgPath.Load(provider == QuotaProvider.Codex ? "chatgpt.svg" : "claude.svg");
-        if (path is null)
-        {
-            g.FillRounded(rect, rect.Width / 4f, Theme.Provider(provider));
-            return;
-        }
-
-        using var clone = (GraphicsPath)path.Clone();
-        using var transform = new Matrix();
-        transform.Translate(rect.X, rect.Y);
-        transform.Scale(rect.Width, rect.Height);
-        clone.Transform(transform);
-
-        using var brush = new SolidBrush(Theme.Provider(provider));
-        g.FillPath(brush, clone);
-    }
-
-    private static string ValueText(QuotaState state) => state switch
-    {
-        QuotaState.Available available => $"{available.Snapshot.Weekly.RemainingPercent}%",
-        QuotaState.Unavailable => "—",
-        _ => "···",
-    };
 
     /// <summary>
-    /// Centres the bar in the taskbar strip, at its left end. Passing the strip
-    /// in keeps it aligned to where the taskbar really is; with no strip to sit
-    /// in it falls back to the bottom-left of the screen.
+    /// Centres the bar in the taskbar strip immediately before the notification
+    /// area. Passing the strip in keeps it aligned to where the taskbar really
+    /// is; with no usable notification area it falls back to the taskbar's
+    /// right edge.
     /// </summary>
     public void Reposition(Rectangle taskbar = default)
     {
@@ -341,12 +291,15 @@ public sealed class OverlayForm : LayeredForm
         if (taskbar.Height >= size.Height && taskbar.Width > 0)
         {
             top = taskbar.Top + (taskbar.Height - size.Height) / 2;
-            left = taskbar.Left + (int)S(ScreenMargin, scale);
+            var notificationArea = Rectangle.Intersect(Native.NotificationAreaBounds(), taskbar);
+            var rightEdge = notificationArea.Width > 0 ? notificationArea.Left : taskbar.Right;
+            left = Math.Max(taskbar.Left + (int)S(ScreenMargin, scale),
+                rightEdge - size.Width - (int)S(ScreenMargin, scale));
         }
         else
         {
             top = screen.Bounds.Bottom - size.Height - (int)S(6f, scale);
-            left = screen.Bounds.Left + (int)S(ScreenMargin, scale);
+            left = screen.Bounds.Right - size.Width - (int)S(ScreenMargin, scale);
         }
 
         Bounds = new Rectangle(left, top, size.Width, size.Height);
@@ -360,18 +313,46 @@ public sealed class OverlayForm : LayeredForm
         inFlight = cts;
         previous?.Dispose();
 
-        var codexTask = ReadSafely(() => CodexQuotaService.FetchAsync(cts.Token));
-        var claudeTask = ReadSafely(() => ClaudeQuotaService.FetchAsync(cts.Token));
-        var results = await Task.WhenAll(codexTask, claudeTask);
+        var quotaTask = ReadSafely(() => CodexQuotaService.FetchAsync(cts.Token));
+        var milestoneTask = ReadMilestonesSafely(cts.Token);
+        await Task.WhenAll(quotaTask, milestoneTask);
+        var result = await quotaTask;
 
         if (cts.IsCancellationRequested || IsDisposed) return;
 
-        codexState = Next(results[0], codexState);
-        claudeState = Next(results[1], claudeState);
+        codexState = Next(result, codexState);
+        var milestoneResult = await milestoneTask;
+        if (milestoneResult is not null) milestoneState = milestoneResult;
 
         Reposition();
         Redraw();
         details?.Rebuild();
+    }
+
+    private static async Task<MilestoneSnapshot?> ReadMilestonesSafely(CancellationToken token)
+    {
+        try { return await CodexMilestoneService.FetchAsync(token); }
+        catch (OperationCanceledException) { return null; }
+        catch (Exception e)
+        {
+            Log.Error($"milestone read failed: {e}");
+            return new([], DateTimeOffset.Now, "会话里程碑暂不可用");
+        }
+    }
+
+    private async Task RefreshMilestonesAsync()
+    {
+        if (milestoneRefreshRunning || IsDisposed) return;
+        milestoneRefreshRunning = true;
+        try
+        {
+            var next = await ReadMilestonesSafely(CancellationToken.None);
+            if (next is null || IsDisposed) return;
+            milestoneState = next;
+            Redraw();
+            details?.Rebuild();
+        }
+        finally { milestoneRefreshRunning = false; }
     }
 
     private static async Task<(QuotaSnapshot? Snapshot, Exception? Error)> ReadSafely(Func<Task<QuotaSnapshot>> operation)
@@ -416,6 +397,27 @@ public sealed class OverlayForm : LayeredForm
         // before this handler runs; without the guard the click would reopen it.
         if (DateTime.UtcNow - detailsClosedAt < TimeSpan.FromMilliseconds(250)) return;
 
+        OpenDetails();
+    }
+
+    /// <summary>
+    /// Opens (or raises) the details panel without toggling it closed. A second
+    /// launch of the desktop shortcut uses this to activate the running instance.
+    /// </summary>
+    public void OpenDetails()
+    {
+        if (InvokeRequired)
+        {
+            BeginInvoke(OpenDetails);
+            return;
+        }
+        if (IsDisposed) return;
+        if (details is { IsDisposed: false, Visible: true })
+        {
+            details.BringToFront(activate: true);
+            return;
+        }
+
         details = new DetailsForm(this);
         details.FormClosed += (_, _) =>
         {
@@ -445,6 +447,7 @@ public sealed class OverlayForm : LayeredForm
             foregroundHook = taskbarHook = IntPtr.Zero;
             foregroundProc = taskbarProc = null;
             refreshTimer.Dispose();
+            milestoneTimer.Dispose();
             topmostTimer.Dispose();
             inFlight?.Cancel();
             inFlight?.Dispose();

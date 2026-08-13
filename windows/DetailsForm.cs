@@ -4,55 +4,81 @@ using System.Runtime.InteropServices;
 
 namespace QuotaBlocks;
 
-/// <summary>
-/// The panel that opens above the bar: every window with its remaining
-/// percentage and reset time, where the numbers came from, and the app actions.
-/// </summary>
+/// <summary>Light, three-state tray panel: overview, then one conversation.</summary>
 public sealed class DetailsForm : LayeredForm
 {
-    private const float PadX = 13f;
-    private const float PadY = 10f;
-    private const float LineHeight = 16f;
-    private const float HeadingHeight = 21f;
-    private const float ActionHeight = 22f;
-    private const float SeparatorHeight = 9f;
-    private const float ColumnGap = 20f;
-    private const float CornerRadius = 10f;
-    private const float IconSize = 11f;
-
     private readonly OverlayForm owner;
-    private readonly List<Item> items = [];
-    // Held in a field so the callback is not collected while the hook is live.
+    private readonly List<HitTarget> hitTargets = [];
     private Native.HookProc? mouseProc;
     private IntPtr mouseHook;
     private int hoverIndex = -1;
+    private string? selectedId;
+    private float detailScrollOffset;
+    private float detailContentHeight;
+    private RectangleF detailViewport = RectangleF.Empty;
+    private RectangleF scrollbarTrack = RectangleF.Empty;
+    private RectangleF scrollbarThumb = RectangleF.Empty;
+    private bool draggingScrollbar;
+    private float dragStartY;
+    private float dragStartOffset;
+    private bool pinned;
+
+    private sealed record HitTarget(RectangleF Rect, System.Action Run);
+
+    private static readonly Color Paper = Color.FromArgb(255, 255, 250, 244);
+    private static readonly Color Card = Color.FromArgb(255, 255, 253, 249);
+    private static readonly Color Ink = Color.FromArgb(255, 57, 49, 43);
+    private static readonly Color Muted = Color.FromArgb(255, 119, 111, 103);
+    private static readonly Color Border = Color.FromArgb(255, 226, 213, 202);
+    private static readonly Color Blue = Color.FromArgb(255, 210, 82, 45);
+    private static readonly Color Green = Color.FromArgb(255, 20, 130, 92);
+    private static readonly Color Amber = Color.FromArgb(255, 190, 132, 55);
+    private static readonly Color Red = Color.FromArgb(255, 190, 65, 47);
+    private static readonly Color SoftBlue = Color.FromArgb(255, 248, 232, 223);
 
     public DetailsForm(OverlayForm owner) : base(clickThroughFocus: false)
     {
         this.owner = owner;
         TopMost = true;
         KeyPreview = true;
-        Build();
+        selectedId = owner.MilestoneState.Conversations.FirstOrDefault()?.Id;
     }
 
-    private abstract record Item
-    {
-        public sealed record Heading(QuotaProvider Provider, string Text) : Item;
-
-        public sealed record Line(string Label, string Value, string? Detail) : Item;
-
-        public sealed record Note(string Text) : Item;
-
-        public sealed record Separator : Item;
-
-        public sealed record Action(string Text, bool? Checked, System.Action Run) : Item;
-    }
+    private float ScaleFactor => DeviceDpi / 96f;
+    private float S(float value) => value * ScaleFactor;
 
     public void Rebuild()
     {
-        Build();
+        var oldBottom = Bottom;
         var size = MeasureContent();
-        Bounds = new Rectangle(Left, Bottom - size.Height, size.Width, size.Height);
+        Bounds = new Rectangle(Left, oldBottom - size.Height, size.Width, size.Height);
+        Redraw();
+    }
+
+    public void SelectFirst()
+    {
+        selectedId = owner.MilestoneState.Conversations.FirstOrDefault()?.Id;
+        detailScrollOffset = 0;
+        Rebuild();
+    }
+
+    public void SelectSecond()
+    {
+        selectedId = owner.MilestoneState.Conversations.Skip(1).FirstOrDefault()?.Id
+            ?? owner.MilestoneState.Conversations.FirstOrDefault()?.Id;
+        detailScrollOffset = 0;
+        Rebuild();
+    }
+
+    public void ScrollToBottom()
+    {
+        detailScrollOffset = MaxDetailScroll;
+        Redraw();
+    }
+
+    public void SetPinnedForQa()
+    {
+        pinned = true;
         Redraw();
     }
 
@@ -60,373 +86,362 @@ public sealed class DetailsForm : LayeredForm
     {
         var size = MeasureContent();
         var screen = Screen.FromRectangle(bar);
-        var scale = DpiScale;
-
-        var left = Math.Min(bar.Left, screen.Bounds.Right - size.Width - (int)(8 * scale));
-        var top = Math.Max(screen.Bounds.Top + (int)(8 * scale), bar.Top - size.Height - (int)(8 * scale));
-
-        Bounds = new Rectangle(left, top, size.Width, size.Height);
+        var left = Math.Min(bar.Right - size.Width, screen.WorkingArea.Right - size.Width - (int)S(8));
+        left = Math.Max(screen.WorkingArea.Left + (int)S(8), left);
+        var top = Math.Max(screen.WorkingArea.Top + (int)S(8), bar.Top - size.Height - (int)S(8));
+        Bounds = new(left, top, size.Width, size.Height);
         Show();
         Redraw();
         BringToFront(activate: true);
-
         TakeForeground();
         Activate();
-
-        // Deactivate alone is not enough to dismiss the panel: taking the
-        // foreground can be refused, and clicks on the desktop or the taskbar do
-        // not always produce one. Watching the mouse directly closes it on any
-        // click outside, whatever the focus situation is.
         mouseProc = OnGlobalMouse;
-        mouseHook = Native.SetWindowsHookEx(
-            Native.WH_MOUSE_LL, mouseProc, Native.GetModuleHandle(null), 0);
-
-        Log.Write($"panel shown at {Bounds}, foreground={Native.GetForegroundWindow() == Handle}");
+        mouseHook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, mouseProc, Native.GetModuleHandle(null), 0);
+        Log.Write($"milestone panel shown at {Bounds}");
     }
-
-    private IntPtr OnGlobalMouse(int code, IntPtr wParam, IntPtr lParam)
-    {
-        // Nothing may escape here. An exception thrown inside a native callback
-        // does not reach Application.ThreadException; the kernel terminates the
-        // process outright with STATUS_FATAL_USER_CALLBACK_EXCEPTION. A click
-        // that arrives while the panel is being torn down would otherwise take
-        // the whole app down with it, because both the Bounds read and the
-        // BeginInvoke throw once the form is disposed.
-        try
-        {
-            if (code >= 0 && IsButtonDown(wParam) && !IsDisposed && IsHandleCreated)
-            {
-                var data = Marshal.PtrToStructure<Native.MSLLHOOKSTRUCT>(lParam);
-                if (!Bounds.Contains(data.Point.X, data.Point.Y))
-                {
-                    // Never close from inside the hook: it runs ahead of the
-                    // click being delivered, and tearing the window down here
-                    // would stall input for every process on the machine.
-                    BeginInvoke(Close);
-                }
-            }
-        }
-        catch (Exception e)
-        {
-            Log.Error($"mouse hook failed: {e}");
-        }
-
-        return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
-    }
-
-    private static bool IsButtonDown(IntPtr message) =>
-        (int)message is Native.WM_LBUTTONDOWN or Native.WM_RBUTTONDOWN or Native.WM_MBUTTONDOWN;
-
-    private void ReleaseMouseHook()
-    {
-        if (mouseHook != IntPtr.Zero)
-        {
-            Native.UnhookWindowsHookEx(mouseHook);
-            mouseHook = IntPtr.Zero;
-        }
-        mouseProc = null;
-    }
-
-    protected override void OnFormClosed(FormClosedEventArgs e)
-    {
-        ReleaseMouseHook();
-        base.OnFormClosed(e);
-    }
-
-    protected override void Dispose(bool disposing)
-    {
-        // Belt and braces: the hook must be gone before the form is, on every
-        // path, or a later click reaches a callback whose form no longer exists.
-        if (disposing) ReleaseMouseHook();
-        base.Dispose(disposing);
-    }
-
-    private float DpiScale => DeviceDpi / 96f;
-
-    private static float S(float value, float scale) => value * scale;
-
-    private void Build()
-    {
-        items.Clear();
-
-        AddProvider(QuotaProvider.Codex, "ChatGPT / Codex", owner.CodexState);
-        items.Add(new Item.Separator());
-        AddProvider(QuotaProvider.Claude, "Claude", owner.ClaudeState);
-        items.Add(new Item.Separator());
-
-        items.Add(new Item.Action(Loc.T("切换为 English", "切换为中文"), null, () =>
-        {
-            AppSettings.Language = Loc.IsChinese ? AppLanguage.English : AppLanguage.Chinese;
-            owner.ApplyLanguageChange();
-            Rebuild();
-        }));
-        items.Add(new Item.Action(Loc.T("开机自动启动", "Launch at login"), AppSettings.LaunchAtLogin, () =>
-        {
-            AppSettings.LaunchAtLogin = !AppSettings.LaunchAtLogin;
-            Rebuild();
-        }));
-        items.Add(new Item.Action(Loc.T("打开 Codex 额度页面", "Open Codex usage"), null,
-            () => Open("https://chatgpt.com/codex/settings/usage")));
-        items.Add(new Item.Action(Loc.T("打开 Claude 额度页面", "Open Claude usage"), null,
-            () => Open("https://claude.ai/settings/usage")));
-        items.Add(new Item.Action(Loc.T("退出", "Quit"), null, Application.Exit));
-    }
-
-    private void AddProvider(QuotaProvider provider, string title, QuotaState state)
-    {
-        items.Add(new Item.Heading(provider, title));
-
-        switch (state)
-        {
-            case QuotaState.Available available:
-            {
-                var snapshot = available.Snapshot;
-                if (snapshot.Session is { } session)
-                {
-                    items.Add(Line(Loc.T("5 小时", "5-hour"), session));
-                }
-                items.Add(Line(Loc.T("周额度", "Weekly"), snapshot.Weekly));
-                if (snapshot.Extra is { } extra)
-                {
-                    items.Add(Line(snapshot.ExtraLabel ?? "Extra", extra));
-                }
-                foreach (var note in SourceNotes(snapshot))
-                {
-                    items.Add(new Item.Note(note));
-                }
-                break;
-            }
-            case QuotaState.Unavailable unavailable:
-                items.Add(new Item.Note(unavailable.Message));
-                break;
-            default:
-                items.Add(new Item.Note(Loc.T("正在读取…", "Loading…")));
-                break;
-        }
-    }
-
-    /// <summary>
-    /// Only the fallback source is called out, and it says why the reset times
-    /// are missing — the desktop app's log records percentages and nothing else,
-    /// so there is no reset time to show rather than one we failed to parse.
-    /// </summary>
-    private static IEnumerable<string> SourceNotes(QuotaSnapshot snapshot)
-    {
-        if (snapshot.Source != QuotaSource.ClaudeDesktopLog) yield break;
-
-        var sampled = snapshot.SourceSampledAt is { } at ? $" · {at:MM-dd HH:mm}" : "";
-        yield return Loc.T(
-            $"来源：Claude 桌面版本地记录{sampled}",
-            $"Source: Claude desktop log{sampled}");
-        yield return Loc.T(
-            "该来源不含重置时间 · 运行 claude auth login 可恢复",
-            "That source has no reset times · run claude auth login");
-    }
-
-    private static Item.Line Line(string label, QuotaWindow window) => new(
-        label,
-        Loc.T($"剩余 {window.RemainingPercent}%", $"{window.RemainingPercent}% left"),
-        window.ResetsAt is { } reset ? Loc.T($"重置 {Loc.ResetDate(reset)}", $"resets {Loc.ResetDate(reset)}") : null);
 
     protected override Size MeasureContent()
     {
-        var scale = DpiScale;
-        using var bitmap = new Bitmap(1, 1);
-        using var g = Graphics.FromImage(bitmap);
-        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-
-        using var headingFont = Fonts.Ui(S(12f, scale), FontStyle.Bold);
-        using var bodyFont = Fonts.Ui(S(11.5f, scale));
-        using var noteFont = Fonts.Ui(S(10.5f, scale));
-
-        float leftWidth = 0, rightWidth = 0, height = S(PadY, scale) * 2;
-
-        foreach (var item in items)
-        {
-            switch (item)
-            {
-                case Item.Heading heading:
-                    leftWidth = Math.Max(leftWidth, S(IconSize + 6f, scale) + TextWidth(g, heading.Text, headingFont));
-                    height += S(HeadingHeight, scale);
-                    break;
-                case Item.Line line:
-                    leftWidth = Math.Max(leftWidth, S(10f, scale) + TextWidth(g, line.Label, bodyFont));
-                    rightWidth = Math.Max(rightWidth, TextWidth(g, RightText(line), bodyFont));
-                    height += S(LineHeight, scale);
-                    break;
-                case Item.Note note:
-                    leftWidth = Math.Max(leftWidth, S(10f, scale) + TextWidth(g, note.Text, noteFont));
-                    height += S(LineHeight, scale);
-                    break;
-                case Item.Separator:
-                    height += S(SeparatorHeight, scale);
-                    break;
-                case Item.Action action:
-                    leftWidth = Math.Max(leftWidth, TextWidth(g, action.Text, bodyFont) + S(18f, scale));
-                    height += S(ActionHeight, scale);
-                    break;
-            }
-        }
-
-        var width = S(PadX, scale) * 2 + leftWidth + (rightWidth > 0 ? S(ColumnGap, scale) + rightWidth : 0);
-        return new Size((int)Math.Ceiling(width), (int)Math.Ceiling(height));
+        return new((int)Math.Ceiling(S(800)), (int)Math.Ceiling(S(570)));
     }
-
-    private static string RightText(Item.Line line) =>
-        line.Detail is null ? line.Value : $"{line.Value}   {line.Detail}";
-
-    private static float TextWidth(Graphics g, string text, Font font) =>
-        g.MeasureString(text, font, PointF.Empty, StringFormat.GenericTypographic).Width;
 
     protected override void Render(Graphics g, Size size)
     {
-        var theme = Theme.Current;
-        var scale = DpiScale;
-        var bounds = new RectangleF(0.5f, 0.5f, size.Width - 1f, size.Height - 1f);
+        hitTargets.Clear();
+        var panel = new RectangleF(.5f, .5f, size.Width - 1f, size.Height - 1f);
+        g.FillRounded(panel, S(14), Paper);
+        g.DrawRounded(panel, S(14), Border, Math.Max(1, S(1)));
+        RenderSplit(g, size);
+    }
 
-        // The panel is a reading surface, so it stays fully opaque; only the bar
-        // itself is translucent enough to blend into the taskbar.
-        g.FillRounded(bounds, S(CornerRadius, scale), Color.FromArgb(255, theme.Surface));
-        g.DrawRounded(bounds, S(CornerRadius, scale), theme.Border, 1f);
+    private void RenderSplit(Graphics g, Size size)
+    {
+        var conversations = owner.MilestoneState.Conversations.Take(6).ToList();
+        if (selectedId is null || conversations.All(c => c.Id != selectedId))
+            selectedId = conversations.FirstOrDefault()?.Id;
 
-        using var headingFont = Fonts.Ui(S(12f, scale), FontStyle.Bold);
-        using var bodyFont = Fonts.Ui(S(11.5f, scale));
-        using var noteFont = Fonts.Ui(S(10.5f, scale));
-        using var textBrush = new SolidBrush(theme.Text);
-        using var secondaryBrush = new SolidBrush(theme.SecondaryText);
+        var leftWidth = S(310);
+        g.FillRounded(new RectangleF(S(1), S(1), leftWidth, size.Height - S(2)), S(13), Color.FromArgb(255, 239, 243, 244));
+        using (var divider = new Pen(Border, Math.Max(1, S(1))))
+            g.DrawLine(divider, leftWidth, S(1), leftWidth, size.Height - S(1));
 
-        var y = S(PadY, scale);
-        var x = S(PadX, scale);
+        using var leftTitleFont = Fonts.Ui(S(16), FontStyle.Bold);
+        using var titleFont = Fonts.Ui(S(18), FontStyle.Bold);
+        using var bodyFont = Fonts.Ui(S(14));
+        using var smallFont = Fonts.Ui(S(12.5f));
 
-        for (var i = 0; i < items.Count; i++)
+        var lx = S(18);
+        DrawText(g, "任务列表", leftTitleFont, Ink, new(lx, S(16), S(150), S(25)));
+        DrawText(g, $"{conversations.Count} 个任务", smallFont, Muted,
+            new(leftWidth - S(100), S(20), S(80), S(20)), alignRight: true);
+
+        var quotaRect = new RectangleF(lx, S(55), leftWidth - lx - S(16), S(50));
+        g.FillRounded(quotaRect, S(9), Card);
+        g.DrawRounded(quotaRect, S(9), Border, Math.Max(1, S(1)));
+        DrawQuota(g, quotaRect, bodyFont, smallFont);
+
+        var y = S(116);
+        foreach (var conversation in conversations)
         {
-            switch (items[i])
-            {
-                case Item.Heading heading:
-                {
-                    var iconSize = S(IconSize, scale);
-                    var textHeight = g.MeasureString(heading.Text, headingFont, PointF.Empty, StringFormat.GenericTypographic).Height;
-                    DrawIcon(g, heading.Provider, new RectangleF(x, y + (S(HeadingHeight, scale) - iconSize) / 2f, iconSize, iconSize));
-                    g.DrawString(heading.Text, headingFont, textBrush,
-                        x + iconSize + S(6f, scale), y + (S(HeadingHeight, scale) - textHeight) / 2f,
-                        StringFormat.GenericTypographic);
-                    y += S(HeadingHeight, scale);
-                    break;
-                }
-                case Item.Line line:
-                {
-                    var lineHeight = S(LineHeight, scale);
-                    var textHeight = g.MeasureString(line.Label, bodyFont, PointF.Empty, StringFormat.GenericTypographic).Height;
-                    var top = y + (lineHeight - textHeight) / 2f;
-                    g.DrawString(line.Label, bodyFont, secondaryBrush, x + S(10f, scale), top, StringFormat.GenericTypographic);
-
-                    var right = RightText(line);
-                    var rightWidth = TextWidth(g, right, bodyFont);
-                    g.DrawString(right, bodyFont, textBrush, size.Width - S(PadX, scale) - rightWidth, top, StringFormat.GenericTypographic);
-                    y += lineHeight;
-                    break;
-                }
-                case Item.Note note:
-                {
-                    var lineHeight = S(LineHeight, scale);
-                    var textHeight = g.MeasureString(note.Text, noteFont, PointF.Empty, StringFormat.GenericTypographic).Height;
-                    g.DrawString(note.Text, noteFont, secondaryBrush,
-                        x + S(10f, scale), y + (lineHeight - textHeight) / 2f, StringFormat.GenericTypographic);
-                    y += lineHeight;
-                    break;
-                }
-                case Item.Separator:
-                {
-                    var middle = y + S(SeparatorHeight, scale) / 2f;
-                    using var pen = new Pen(theme.Divider, 1f);
-                    g.DrawLine(pen, x, middle, size.Width - x, middle);
-                    y += S(SeparatorHeight, scale);
-                    break;
-                }
-                case Item.Action action:
-                {
-                    var rowHeight = S(ActionHeight, scale);
-                    var rect = new RectangleF(x - S(5f, scale), y, size.Width - 2 * x + S(10f, scale), rowHeight);
-                    if (i == hoverIndex) g.FillRounded(rect, S(5f, scale), theme.Hover);
-
-                    var textHeight = g.MeasureString(action.Text, bodyFont, PointF.Empty, StringFormat.GenericTypographic).Height;
-                    g.DrawString(action.Text, bodyFont, textBrush, x, y + (rowHeight - textHeight) / 2f, StringFormat.GenericTypographic);
-
-                    if (action.Checked == true)
-                    {
-                        DrawCheck(g, theme, new RectangleF(size.Width - S(PadX + 11f, scale), y + rowHeight / 2f - S(4f, scale), S(10f, scale), S(8f, scale)), scale);
-                    }
-                    y += rowHeight;
-                    break;
-                }
-            }
+            var rect = new RectangleF(S(10), y, leftWidth - S(20), S(58));
+            var hitIndex = hitTargets.Count;
+            var selected = conversation.Id == selectedId;
+            DrawConversationCard(g, rect, conversation, bodyFont, smallFont, hitIndex == hoverIndex, selected);
+            var id = conversation.Id;
+            hitTargets.Add(new(rect, () => { selectedId = id; detailScrollOffset = 0; hoverIndex = -1; Redraw(); }));
+            y += S(64);
         }
+
+        var item = conversations.FirstOrDefault(c => c.Id == selectedId);
+        var actionHeight = item is null ? 0 : S(64);
+        detailViewport = new RectangleF(leftWidth + S(1), S(1),
+            size.Width - leftWidth - S(2), size.Height - S(2) - actionHeight);
+        detailContentHeight = detailViewport.Height;
+        detailScrollOffset = Math.Clamp(detailScrollOffset, 0, MaxDetailScroll);
+        var state = g.Save();
+        g.SetClip(detailViewport);
+        g.TranslateTransform(0, -detailScrollOffset);
+        RenderSplitDetail(g, size, leftWidth, item, titleFont, bodyFont, smallFont);
+        g.Restore(state);
+        detailScrollOffset = Math.Clamp(detailScrollOffset, 0, MaxDetailScroll);
+        DrawConversationAction(g, size, leftWidth, item, bodyFont);
+        DrawPinButton(g, size);
+        DrawDetailScrollbar(g, size);
     }
 
-    private static void DrawCheck(Graphics g, Theme theme, RectangleF rect, float scale)
+    private void RenderSplitDetail(Graphics g, Size size, float leftWidth, ConversationMilestone? item,
+        Font titleFont, Font bodyFont, Font smallFont)
     {
-        using var pen = new Pen(theme.Text, Math.Max(1.4f, S(1.4f, scale))) { StartCap = LineCap.Round, EndCap = LineCap.Round };
-        g.DrawLines(pen,
-        [
-            new PointF(rect.Left, rect.Top + rect.Height * 0.55f),
-            new PointF(rect.Left + rect.Width * 0.35f, rect.Bottom),
-            new PointF(rect.Right, rect.Top),
-        ]);
-    }
-
-    private static void DrawIcon(Graphics g, QuotaProvider provider, RectangleF rect)
-    {
-        var path = SvgPath.Load(provider == QuotaProvider.Codex ? "chatgpt.svg" : "claude.svg");
-        if (path is null)
+        var x = leftWidth + S(24);
+        var width = size.Width - x - S(22);
+        if (item is null)
         {
-            g.FillRounded(rect, rect.Width / 4f, Theme.Provider(provider));
+            DrawText(g, owner.MilestoneState.Warning ?? "暂时没有可显示的任务", bodyFont, Muted,
+                new(x, S(36), width, S(30)));
             return;
         }
 
-        using var clone = (GraphicsPath)path.Clone();
-        using var transform = new Matrix();
-        transform.Translate(rect.X, rect.Y);
-        transform.Scale(rect.Width, rect.Height);
-        clone.Transform(transform);
+        DrawText(g, item.Title, titleFont, Ink, new(x, S(20), width - S(90), S(28)));
+        var signalColor = SignalColor(item.Signal);
+        DrawText(g, $"● {item.SignalText}", bodyFont, signalColor, new(x, S(55), width, S(22)));
+        DrawText(g, $"开始 {item.StartedAt.LocalDateTime:HH:mm}  ·  已用 {Duration(item.Elapsed)}  ·  {Relative(item.UpdatedAt)}更新",
+            smallFont, Muted, new(x, S(83), width, S(20)));
 
-        using var brush = new SolidBrush(Theme.Provider(provider));
-        g.FillPath(brush, clone);
+        var currentTextHeight = MeasureWrapped(g, item.CurrentMilestone, bodyFont, width - S(30));
+        var currentHeight = Math.Max(S(94), currentTextHeight + S(57));
+        var current = new RectangleF(x, S(112), width, currentHeight);
+        g.FillRounded(current, S(10), SoftBlue);
+        using (var accent = new SolidBrush(Blue)) g.FillRectangle(accent, current.X, current.Y, S(4), current.Height);
+        DrawText(g, "当前里程碑", smallFont, Blue, new(current.X + S(16), current.Y + S(12), width - S(30), S(20)));
+        DrawWrapped(g, item.CurrentMilestone, bodyFont, Ink,
+            new(current.X + S(16), current.Y + S(39), width - S(30), currentTextHeight + S(4)));
+
+        var headingY = current.Bottom + S(20);
+        DrawText(g, "里程碑", bodyFont, Ink, new(x, headingY, S(100), S(22)));
+        var milestones = item.Milestones.Count == 0
+            ? new[] { new MilestoneEntry("尚未捕捉到阶段说明", item.UpdatedAt, false) }
+            : item.Milestones.ToArray();
+        var y = headingY + S(32);
+        for (var i = 0; i < milestones.Length; i++)
+        {
+            var m = milestones[i];
+            var lineX = x + S(5);
+            var milestoneTextWidth = width - S(92);
+            var milestoneTextHeight = MeasureWrapped(g, m.Text, bodyFont, milestoneTextWidth);
+            var rowHeight = Math.Max(S(58), milestoneTextHeight + S(28));
+            if (i < milestones.Length - 1)
+            {
+                using var pen = new Pen(Color.FromArgb(255, 205, 211, 214), Math.Max(1, S(1)));
+                g.DrawLine(pen, lineX, y + S(8), lineX, y + rowHeight);
+            }
+            using (var brush = new SolidBrush(m.Completed ? Green : Blue))
+                g.FillEllipse(brush, lineX - S(4), y + S(4), S(8), S(8));
+            DrawWrapped(g, m.Text, bodyFont, Ink, new(x + S(20), y, milestoneTextWidth, milestoneTextHeight + S(3)));
+            DrawText(g, m.At.LocalDateTime.ToString("HH:mm"), smallFont, Muted,
+                new(x + width - S(54), y + S(2), S(54), S(20)), alignRight: true);
+            y += rowHeight;
+        }
+
+        detailContentHeight = y + S(18);
     }
 
-    /// <summary>Maps a point to an action row, or -1 when it is over static content.</summary>
+    private float MaxDetailScroll => Math.Max(0, detailContentHeight - detailViewport.Height);
+
+    private void DrawConversationAction(Graphics g, Size size, float leftWidth,
+        ConversationMilestone? item, Font bodyFont)
+    {
+        if (item is null) return;
+
+        var footerTop = detailViewport.Bottom;
+        var footer = new RectangleF(leftWidth + S(1), footerTop,
+            size.Width - leftWidth - S(2), size.Height - footerTop - S(1));
+        using (var surface = new SolidBrush(Paper)) g.FillRectangle(surface, footer);
+        using (var divider = new Pen(Border, Math.Max(1, S(1))))
+            g.DrawLine(divider, footer.Left, footer.Top, footer.Right, footer.Top);
+
+        var button = new RectangleF(leftWidth + S(24), footerTop + S(12),
+            size.Width - leftWidth - S(48), S(40));
+        var hitIndex = hitTargets.Count;
+        var hover = hitIndex == hoverIndex;
+        g.FillRounded(button, S(9), hover ? Color.FromArgb(255, 191, 67, 34) : Blue);
+        DrawText(g, "回到这个 Codex 对话  ↗", bodyFont, Color.White, button, centered: true);
+        hitTargets.Add(new(button, () => OpenConversation(item.Id)));
+    }
+
+    private void DrawPinButton(Graphics g, Size size)
+    {
+        using var font = Fonts.Ui(S(12.5f), pinned ? FontStyle.Bold : FontStyle.Regular);
+        var rect = new RectangleF(size.Width - S(92), S(12), S(72), S(30));
+        var hover = hitTargets.Count == hoverIndex;
+        var surface = pinned ? Color.FromArgb(255, 248, 232, 223)
+            : hover ? Color.FromArgb(255, 250, 242, 235) : Card;
+        g.FillRounded(rect, S(8), surface);
+        g.DrawRounded(rect, S(8), pinned ? Color.FromArgb(255, 225, 151, 122) : Border, Math.Max(1, S(1)));
+        DrawText(g, pinned ? "已固定" : "固定", font, pinned ? Blue : Ink, rect, centered: true);
+        hitTargets.Add(new(rect, () => { pinned = !pinned; hoverIndex = -1; Redraw(); }));
+    }
+
+    private void DrawDetailScrollbar(Graphics g, Size size)
+    {
+        scrollbarTrack = RectangleF.Empty;
+        scrollbarThumb = RectangleF.Empty;
+        if (MaxDetailScroll <= S(1)) return;
+
+        scrollbarTrack = new RectangleF(size.Width - S(9), detailViewport.Top + S(10), S(4),
+            detailViewport.Height - S(20));
+        g.FillRounded(scrollbarTrack, S(2), Color.FromArgb(255, 231, 223, 216));
+        var thumbHeight = Math.Max(S(42), scrollbarTrack.Height * detailViewport.Height / detailContentHeight);
+        var travel = scrollbarTrack.Height - thumbHeight;
+        var thumbY = scrollbarTrack.Y + travel * detailScrollOffset / MaxDetailScroll;
+        scrollbarThumb = new RectangleF(scrollbarTrack.X, thumbY, scrollbarTrack.Width, thumbHeight);
+        g.FillRounded(scrollbarThumb, S(2), Blue);
+    }
+
+    private void DrawQuota(Graphics g, RectangleF rect, Font bodyFont, Font smallFont)
+    {
+        DrawText(g, "本周额度", bodyFont, Ink, new(rect.X + S(12), rect.Y + S(8), S(100), S(18)));
+        var pct = owner.CodexState is QuotaState.Available available
+            ? available.Snapshot.Weekly.RemainingPercent : (int?)null;
+        DrawText(g, pct is null ? "读取中" : $"剩余 {pct}%", bodyFont, pct is null ? Muted : Green,
+            new(rect.Right - S(90), rect.Y + S(8), S(76), S(18)), alignRight: true);
+        var track = new RectangleF(rect.X + S(12), rect.Bottom - S(13), rect.Width - S(24), S(4));
+        g.FillRounded(track, S(2), Color.FromArgb(255, 230, 229, 224));
+        if (pct is not null)
+            g.FillRounded(new(track.X, track.Y, track.Width * pct.Value / 100f, track.Height), S(2), Green);
+    }
+
+    private void DrawConversationCard(Graphics g, RectangleF rect, ConversationMilestone item, Font bodyFont, Font smallFont, bool hover, bool selected = false)
+    {
+        g.FillRounded(rect, S(9), hover || selected ? SoftBlue : Card);
+        g.DrawRounded(rect, S(9), selected ? Color.FromArgb(255, 232, 176, 155) : Border, Math.Max(1, S(1)));
+        if (selected)
+        {
+            g.FillRounded(new RectangleF(rect.X, rect.Y + S(7), S(3), rect.Height - S(14)), S(1.5f), Blue);
+        }
+        var dotColor = SignalColor(item.Signal);
+        using (var brush = new SolidBrush(dotColor)) g.FillEllipse(brush, rect.X + S(12), rect.Y + S(13), S(7), S(7));
+        DrawText(g, item.Title, bodyFont, Ink, new(rect.X + S(26), rect.Y + S(7), rect.Width - S(128), S(20)));
+        DrawText(g, item.SignalText, smallFont, dotColor, new(rect.Right - S(96), rect.Y + S(8), S(82), S(18)), alignRight: true);
+        DrawText(g, item.CurrentMilestone, smallFont, Muted,
+            new(rect.X + S(26), rect.Y + S(30), rect.Width - S(116), S(18)));
+        DrawText(g, Relative(item.UpdatedAt), smallFont, Muted,
+            new(rect.Right - S(90), rect.Y + S(30), S(76), S(18)), alignRight: true);
+        var track = new RectangleF(rect.X + S(26), rect.Bottom - S(8), rect.Width - S(40), S(3));
+        g.FillRounded(track, S(1.5f), Color.FromArgb(255, 232, 231, 227));
+        g.FillRounded(new(track.X, track.Y, (float)(track.Width * item.Progress), track.Height), S(1.5f), dotColor);
+    }
+
+    private static Color SignalColor(ConversationSignal signal) => signal switch
+    {
+        ConversationSignal.Active => Blue,
+        ConversationSignal.Recent => Green,
+        ConversationSignal.Completed => Green,
+        ConversationSignal.Stalled => Amber,
+        ConversationSignal.Failed => Red,
+        _ => Muted,
+    };
+
+    private static string Relative(DateTimeOffset at)
+    {
+        var age = DateTimeOffset.Now - at;
+        if (age.TotalMinutes < 1) return "刚刚";
+        if (age.TotalMinutes < 60) return $"{(int)age.TotalMinutes} 分钟前";
+        if (age.TotalHours < 24) return $"{(int)age.TotalHours} 小时前";
+        return at.LocalDateTime.ToString("MM-dd");
+    }
+
+    private static string Duration(TimeSpan span)
+    {
+        if (span < TimeSpan.Zero) span = TimeSpan.Zero;
+        if (span.TotalMinutes < 1) return "<1 分钟";
+        if (span.TotalHours < 1) return $"{(int)span.TotalMinutes} 分钟";
+        return $"{(int)span.TotalHours} 小时 {span.Minutes} 分";
+    }
+
+    private static void DrawText(Graphics g, string text, Font font, Color color, RectangleF rect,
+        bool alignRight = false, bool centered = false)
+    {
+        using var brush = new SolidBrush(color);
+        using var format = new StringFormat(StringFormat.GenericTypographic)
+        {
+            Trimming = StringTrimming.EllipsisCharacter,
+            FormatFlags = StringFormatFlags.NoWrap,
+            Alignment = centered ? StringAlignment.Center : alignRight ? StringAlignment.Far : StringAlignment.Near,
+            LineAlignment = centered ? StringAlignment.Center : StringAlignment.Near,
+        };
+        g.DrawString(text, font, brush, rect, format);
+    }
+
+    private static void DrawWrapped(Graphics g, string text, Font font, Color color, RectangleF rect)
+    {
+        using var brush = new SolidBrush(color);
+        using var format = new StringFormat(StringFormat.GenericDefault)
+        {
+            Trimming = StringTrimming.EllipsisCharacter,
+            Alignment = StringAlignment.Near,
+            LineAlignment = StringAlignment.Near,
+        };
+        g.DrawString(text, font, brush, rect, format);
+    }
+
+    private static float MeasureWrapped(Graphics g, string text, Font font, float width)
+    {
+        using var format = new StringFormat(StringFormat.GenericDefault)
+        {
+            Alignment = StringAlignment.Near,
+            LineAlignment = StringAlignment.Near,
+        };
+        return (float)Math.Ceiling(g.MeasureString(text, font, new SizeF(width, 100_000), format).Height);
+    }
+
     private int HitTest(Point point)
     {
-        var scale = DpiScale;
-        var y = S(PadY, scale);
-
-        for (var i = 0; i < items.Count; i++)
-        {
-            var height = items[i] switch
-            {
-                Item.Heading => S(HeadingHeight, scale),
-                Item.Line or Item.Note => S(LineHeight, scale),
-                Item.Separator => S(SeparatorHeight, scale),
-                _ => S(ActionHeight, scale),
-            };
-            if (point.Y >= y && point.Y < y + height) return items[i] is Item.Action ? i : -1;
-            y += height;
-        }
+        for (var i = 0; i < hitTargets.Count; i++) if (hitTargets[i].Rect.Contains(point)) return i;
         return -1;
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        if (draggingScrollbar)
+        {
+            var travel = scrollbarTrack.Height - scrollbarThumb.Height;
+            if (travel > 0)
+                detailScrollOffset = Math.Clamp(dragStartOffset + (e.Y - dragStartY) * MaxDetailScroll / travel, 0, MaxDetailScroll);
+            Cursor = Cursors.SizeNS;
+            Redraw();
+            return;
+        }
         var index = HitTest(e.Location);
-        if (index == hoverIndex) return;
+        var overScrollbar = scrollbarThumb.Contains(e.Location);
+        if (index == hoverIndex && Cursor == (overScrollbar ? Cursors.SizeNS : index >= 0 ? Cursors.Hand : Cursors.Default)) return;
         hoverIndex = index;
-        Cursor = index >= 0 ? Cursors.Hand : Cursors.Default;
+        Cursor = overScrollbar ? Cursors.SizeNS : index >= 0 ? Cursors.Hand : Cursors.Default;
+        Redraw();
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.Button != MouseButtons.Left) return;
+        if (scrollbarThumb.Contains(e.Location))
+        {
+            draggingScrollbar = true;
+            dragStartY = e.Y;
+            dragStartOffset = detailScrollOffset;
+            Capture = true;
+            return;
+        }
+        if (scrollbarTrack.Contains(e.Location) && MaxDetailScroll > 0)
+        {
+            var ratio = Math.Clamp((e.Y - scrollbarTrack.Top) / scrollbarTrack.Height, 0, 1);
+            detailScrollOffset = ratio * MaxDetailScroll;
+            Redraw();
+        }
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (!draggingScrollbar) return;
+        draggingScrollbar = false;
+        Capture = false;
+        Cursor = scrollbarThumb.Contains(e.Location) ? Cursors.SizeNS : Cursors.Default;
+    }
+
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        if (!detailViewport.Contains(e.Location) || MaxDetailScroll <= 0) return;
+        var steps = e.Delta / 120f;
+        detailScrollOffset = Math.Clamp(detailScrollOffset - steps * S(58), 0, MaxDetailScroll);
         Redraw();
     }
 
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
+        if (draggingScrollbar) return;
         if (hoverIndex < 0) return;
         hoverIndex = -1;
         Redraw();
@@ -436,21 +451,55 @@ public sealed class DetailsForm : LayeredForm
     {
         base.OnMouseClick(e);
         var index = HitTest(e.Location);
-        if (index >= 0 && items[index] is Item.Action action) action.Run();
+        if (index >= 0) hitTargets[index].Run();
     }
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);
-        if (e.KeyCode == Keys.Escape) Close();
+        if (e.KeyCode == Keys.Escape)
+            Close();
     }
 
     protected override void OnDeactivate(EventArgs e)
     {
         base.OnDeactivate(e);
-        Close();
+        if (Program.QaMode is null && !pinned) Close();
     }
 
-    private static void Open(string url) =>
-        Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+    private IntPtr OnGlobalMouse(int code, IntPtr wParam, IntPtr lParam)
+    {
+        try
+        {
+            if (code >= 0 && (int)wParam is Native.WM_LBUTTONDOWN or Native.WM_RBUTTONDOWN or Native.WM_MBUTTONDOWN
+                && !IsDisposed && IsHandleCreated)
+            {
+                var data = Marshal.PtrToStructure<Native.MSLLHOOKSTRUCT>(lParam);
+                if (!pinned && !Bounds.Contains(data.Point.X, data.Point.Y)) BeginInvoke(Close);
+            }
+        }
+        catch (Exception e) { Log.Error($"mouse hook failed: {e}"); }
+        return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+    }
+
+    private void ReleaseMouseHook()
+    {
+        if (mouseHook != IntPtr.Zero) Native.UnhookWindowsHookEx(mouseHook);
+        mouseHook = IntPtr.Zero;
+        mouseProc = null;
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e) { ReleaseMouseHook(); base.OnFormClosed(e); }
+    protected override void Dispose(bool disposing) { if (disposing) ReleaseMouseHook(); base.Dispose(disposing); }
+    private static void OpenConversation(string id)
+    {
+        var uri = $"codex://threads/{Uri.EscapeDataString(id)}";
+        try { Process.Start(new ProcessStartInfo(uri) { UseShellExecute = true }); }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            try { Clipboard.SetText(uri); } catch { }
+            MessageBox.Show("没有找到可处理 Codex 链接的程序。链接已复制到剪贴板。",
+                "无法打开 Codex 对话", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+    }
 }

@@ -302,6 +302,10 @@ internal static class Native
     [DllImport("user32.dll", EntryPoint = "FindWindowW", CharSet = CharSet.Unicode)]
     public static extern IntPtr FindWindow(string? className, string? windowName);
 
+    [DllImport("user32.dll", EntryPoint = "FindWindowExW", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindowEx(
+        IntPtr parent, IntPtr childAfter, string? className, string? windowName);
+
     [DllImport("user32.dll", ExactSpelling = true)]
     public static extern bool IsWindowVisible(IntPtr hWnd);
 
@@ -350,6 +354,22 @@ internal static class Native
     }
 
     public static IntPtr TaskbarWindow() => FindWindow("Shell_TrayWnd", null);
+
+    /// <summary>
+    /// The taskbar's notification area (hidden-icons button, status icons and
+    /// clock). The quota bar sits immediately before this rectangle.
+    /// </summary>
+    public static Rectangle NotificationAreaBounds()
+    {
+        var taskbar = TaskbarWindow();
+        if (taskbar == IntPtr.Zero) return Rectangle.Empty;
+
+        var notificationArea = FindWindowEx(taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
+        if (notificationArea == IntPtr.Zero || !IsWindowVisible(notificationArea))
+            return Rectangle.Empty;
+        if (!GetWindowRect(notificationArea, out var rect)) return Rectangle.Empty;
+        return Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+    }
 
     /// <summary>
     /// True when the window spans the whole monitor. The shell's own windows are
